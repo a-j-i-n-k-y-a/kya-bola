@@ -1,0 +1,6 @@
+.env
+*.db
+*.wav
+__pycache__/
+.venv/
+.DS_Store
