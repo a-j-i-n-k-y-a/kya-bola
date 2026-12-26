@@ -1,7 +1,7 @@
 """What the agent may do. Each function is one tool. Rules live in rules.py."""
 from datetime import datetime, timedelta
 
-from . import calls, rules
+from . import calls, rules, speech
 from .rules import RuleError
 
 EDITABLE = ("problem", "person", "contact", "destination")
@@ -56,45 +56,90 @@ def offer(e):
     return ", ".join(b for b in bits if b)
 
 
-def waiting_for(con, who):
+def offer_passed(e):
+    now = rules.now()
+    return bool(e["offer_day"]) and (e["offer_day"], e["offer_time"] or "23:59") < (now.date().isoformat(), now.strftime("%H:%M"))
+
+
+def needs_answer(con, who):
+    """Errands that are stuck until this person answers."""
     items = []
-    state = "waiting_for_child" if who["role"] == "child" else "waiting_for_parent"
-    for row in con.execute("SELECT * FROM errands WHERE state = ? ORDER BY id", (state,)):
+    for row in con.execute("SELECT * FROM errands WHERE state NOT IN ('draft','done','not_done','cancelled') AND type != 'reminder' ORDER BY id"):
         e = dict(row)
+        what = f"Errand {e['id']}: {e['problem'] or e['type']}."
+        if offer_passed(e) and e["state"] in ("waiting_for_child", "waiting_for_parent"):
+            if who["role"] == "child":
+                items.append(f"{what} {offer(e)} was offered, but nobody agreed in time and that time has passed. NOT booked. Ask for a new day and time, "
+                             "then call update_errand reject with them. Or cancel.")
+            continue
         if who["role"] == "parent":
-            items.append(f"Errand {e['id']}: {e['problem'] or e['type']}. Offered: {offer(e)}. NOT booked yet. Ask if this suits them, then call update_errand approve or reject.")
-        elif e["missed"] >= 2:
-            items.append(f"Errand {e['id']}: {e['problem'] or e['type']}. They did not come twice. Ask whether to try again (approve) or cancel.")
-        else:
-            items.append(f"Errand {e['id']}: {e['problem'] or e['type']}. Offered: {offer(e)}. NOT booked, so nobody is coming yet. Ask if they agree, then call update_errand approve or reject.")
+            if e["state"] == "waiting_for_parent":
+                items.append(f"{what} Offered: {offer(e)}. NOT booked yet. Ask if this suits them. Yes: call update_errand approve. "
+                             "No: ask which day and time suits, then call update_errand reject with that day and time.")
+        elif e["state"] == "waiting_for_child" and e["missed"] >= 2:
+            items.append(f"{what} They did not come twice. Ask whether to try again (approve) or cancel.")
+        elif e["state"] == "waiting_for_child":
+            asked = f" You already asked for {rupees(e['target'])} and they did not agree." if e["target"] and e["tries"] and e["offer_price"] > e["target"] else ""
+            items.append(f"{what} Offered: {offer(e)}.{asked} NOT booked, so nobody is coming yet. Ask if they agree. Yes: call update_errand approve. "
+                         "Another price or time to try: call update_errand reject with that amount, or day and time.")
+        elif e["state"] == "waiting_for_parent" and calls.parent_out_of_reach(con, e):
+            parent = calls.parent_for(con, e)["name"]
+            items.append(f"{what} Offered: {offer(e)}. NOT booked. {e['note'] or parent + ' cannot be rung'}. Ask if {parent} has agreed to this time. "
+                         "Only if they say yes, call update_errand approve.")
+        elif e["note"]:
+            items.append(f"{what} {e['note']}. Ask what to do: ring again (approve), try another price or time (reject with that amount, or day and time), or cancel.")
+    return items
+
+
+def waiting_for(con, who):
+    items = needs_answer(con, who)
     if who["role"] == "child":
-        for row in con.execute("SELECT * FROM errands WHERE state = 'booked' AND type != 'reminder' ORDER BY id"):
+        for row in con.execute("SELECT * FROM errands WHERE state = 'booked' AND type != 'reminder' AND note IS NULL ORDER BY id"):
             e = dict(row)
             items.append(f"Errand {e['id']}: booked. {offer(e)}. Ask if they would like to phone their parent with the news themselves. "
                          "When they say they have told them, call update_errand told_parent.")
     return items
 
 
+def remember(con, who, text, errand_id=None):
+    earlier = speech.memory(con, who, errand_id)
+    return f"{text} ||| {earlier}" if earlier else text
+
+
+def start_talk(con, call_id, who, ours, errand_id):
+    if call_id:
+        con.execute("INSERT OR IGNORE INTO talks (call_id, started, name, role, kind, errand_id) VALUES (?,?,?,?,?,?)",
+                    (call_id, rules.now().isoformat(timespec="seconds"), who["name"], who["role"], ours["kind"] if ours else "rang in", errand_id))
+
+
 # 1. Call starts
 def load_caller(con, who, call_id):
-    ours = calls.on_the_line(con, who["id"], call_id) if who else None
     if not who:
         return {"known": "no", "name": "", "role": "unknown", "language": "Marathi", "waiting": "",
                 "messages": "", "say": "This number is not in the family. Share nothing. Take no errand. Say a family member must add this number."}
+    ours = calls.on_the_line(con, who, call_id) if who else None
+    if who and who["role"] == "vendor":
+        job = ours or calls.vendor_errand(con, who["id"])
+        log(con, call_id, who["name"], "call_answered" if ours else "call_started")
+        start_talk(con, call_id, who, job if ours else None, job and job["errand_id"])
+        return {"known": "yes", "name": who["name"], "role": "vendor", "language": speech.VENDOR_LANGUAGE, "messages": "none",
+                "waiting": remember(con, who, calls.purpose(con, job), job["errand_id"]) if job else "nothing",
+                "say": "" if job else "This is a vendor with no open job. Share nothing about the family. Say they will be rung if needed, and end the call."}
     rows = con.execute("SELECT m.id, m.text, p.name FROM messages m JOIN people p ON p.id = m.from_id "
                        "WHERE m.to_role = ? AND m.heard = 0 AND m.from_id != ? ORDER BY m.id", (who["role"], who["id"])).fetchall()
     for r in rows:
         con.execute("UPDATE messages SET heard_in = ? WHERE id = ?", (call_id, r["id"]))
     log(con, call_id, who["name"], "call_answered" if ours else "call_started")
+    start_talk(con, call_id, who, ours, ours and ours["errand_id"])
     waiting = waiting_for(con, who)
+    if not ours or ours["kind"] == "summary":  # News counts as told only once this call ends.
+        news = calls.news_for(con, who["id"])
+        waiting = ["News: " + n["text"] for n in news] + waiting
+        con.executemany("UPDATE news SET heard_in = ? WHERE id = ?", [(call_id, n["id"]) for n in news])
     if ours:
         waiting.insert(0, calls.purpose(con, ours))
-    else:  # They rang us first, so give them the news now. It counts once this call ends.
-        for e in calls.results_for(con, who["id"]):
-            waiting.append("News to tell them: " + calls.result_line(e))
-            set_fields(con, e["id"], heard_in=call_id)
     return {"known": "yes", "name": who["name"], "role": who["role"], "language": who["language"],
-            "waiting": " | ".join(waiting) or "nothing",
+            "waiting": remember(con, who, " | ".join(waiting) or "nothing"),
             "messages": " | ".join(f"From {r['name']}: {r['text']}" for r in rows) or "none", "say": ""}
 
 
@@ -139,7 +184,13 @@ def save_errand(con, who, call_id, errand_id=None, type=None, day=None, time=Non
         return {"errand_id": e["id"], "missing": missing, "say": f"Ask only for: {missing[0]}."}
     set_fields(con, e["id"], read_back=1)
     return {"errand_id": e["id"], "missing": [], "read_back": describe(e),
-            "say": "Read all of read_back to the caller in their language, then ask if it is correct. Do not call confirm_errand until they answer."}
+            "say": "Read all of read_back to the caller in their language, then ask if it is correct. Do not call confirm_errand until they answer."
+                   + (f" Also say that after their yes, you will ring {e['contact']} about it." if will_ring(con, e) else "")}
+
+
+def will_ring(con, e):
+    contact = calls.contact_for(con, e)
+    return bool(e["type"] != "reminder" and contact and not calls.why_not(contact))
 
 
 # 3. Confirm it
@@ -160,18 +211,18 @@ def confirm_errand(con, who, call_id, errand_id, caller_words):
         if blocked:
             return {"state": e["state"], "say": f"Say it is written down, but no reminder call will be made because {blocked}."}
         calls.schedule_reminder(con, e, person)
-        report = "" if person["id"] == who["id"] else f" You will ring {person['name']} again later to ask if it was done, then ring the caller with the answer."
+        report = "" if person["id"] == who["id"] else f" You will ring {person['name']} again later to ask if it was done, and give the caller the answer in the daily summary call."
         return {"state": e["state"], "say": f"Say it is saved, and that you will ring {person['name']} on {when(e['day'], e['time'])}.{report}"}
     move_errand(con, e, "calling_vendor", who, call_id)
-    return {"state": e["state"], "say": "Say it is written down. You cannot phone vendors yet. Ask them to call back with the price and time the vendor gives. "
-            "No reminder call is set up by this. If they asked you to ring someone, save a separate errand of type reminder now, and do not promise the call before that is confirmed."}
+    return {"state": e["state"], "say": "Say it is saved. " + calls.ring_vendor(con, e) + " No reminder call is set up by this. If they asked you to ring a parent, "
+            "save a separate errand of type reminder now, and do not promise that call before it is confirmed."}
 
 
 # 4. See errands
 STATUS = {  # The agent says these. A bare state name made it guess that someone was coming.
     "draft": "Not saved yet. The caller still has to complete or confirm it.",
     "confirmed": "Saved. Nobody has been called and nothing is booked.",
-    "calling_vendor": "Saved, but NOT booked. Nobody has been called, so nobody is coming yet. The family must ask for the price and time.",
+    "calling_vendor": "Saved, but NOT booked, so nobody is coming yet. The price and time are still needed.",
     "waiting_for_child": "NOT booked. The child must decide first.",
     "waiting_for_parent": "NOT booked. The parent must agree first.",
     "booked": "Booked.",
@@ -186,7 +237,9 @@ def status(con, e):
         if not call:
             return "Written down. No reminder call will be made."
         return f"{e['person']} will be rung at that time." if call["kind"] == "remind" else f"{e['person']} was reminded, and will be asked later if it was done."
-    return STATUS[e["state"]]
+    if calls.open_call(con, e["id"], "vendor_ask"):
+        return f"NOT booked yet. {e['contact']} will be rung about the price and time."
+    return f"{STATUS[e['state']]} {e['note'] or ''}".strip()
 
 
 def list_errands(con, who, call_id):
@@ -197,28 +250,118 @@ def list_errands(con, who, call_id):
 
 def go_book(con, e, who, call_id):
     move_errand(con, e, "booked", who, call_id)
-    set_fields(con, e["id"], tell_by=(rules.now() + timedelta(minutes=rules.TELL_MINUTES)).isoformat(timespec="minutes"))
+    set_fields(con, e["id"], note=None, vendor_ok=int(who["role"] == "vendor"),
+               tell_by=(rules.now() + timedelta(minutes=rules.TELL_MINUTES)).isoformat(timespec="minutes"))
+    contact = calls.contact_for(con, e)
+    if who["role"] != "vendor" and contact and not calls.why_not(contact):
+        calls.ring_vendor(con, e, "vendor_confirm")
+    elif who["role"] != "child":
+        calls.add_news(con, calls.child_for(con, e), f"Booked for {e['problem'] or e['type']}: {offer(e)}")
 
 
 def after_price_ok(con, e, who, call_id):
     if e["type"] in rules.PARENT_MUST_AGREE and who["role"] != "parent":
         move_errand(con, e, "waiting_for_parent", who, call_id)
-        return "The price is fine. It is not booked yet: the parent must agree to the day and time. Suggest the caller phones them, or they can call this number."
+        parent = calls.parent_for(con, e)["name"]
+        if calls.ask_parent(con, e):
+            return f"The price is fine. It is not booked yet: say you will ring {parent} to ask if the day and time suit."
+        if who["role"] == "vendor":
+            calls.need_child(con, e)
+            return ""
+        return (f"The price is fine. It is not booked yet: the parent must agree to the day and time. Suggest the caller phones {parent}, or they can call this number."
+                + (f" If the caller says {parent} has already agreed, call update_errand approve." if calls.parent_out_of_reach(con, e) else ""))
     go_book(con, e, who, call_id)
     return "It is booked. Say the day, time and price. Ask the caller which day it is, to check they understood."
+
+
+def try_again(con, e, who, call_id, amount, day, time):
+    """Ask the vendor again, with a new price or time if one was given."""
+    if amount and who["role"] != "child":
+        raise RuleError("Only the child sets the price.")
+    new = {"day": rules.resolve_day(day) if day else e["day"], "time": rules.resolve_time(time) if time else e["time"]}
+    if day or time:
+        rules.check_not_past(new["day"], new["time"])
+    if amount:
+        new.update(target=amount, price_limit=amount)
+    if e["state"] == "calling_vendor" and calls.open_call(con, e["id"], "vendor_ask") and all(e[k] == v for k, v in new.items()):
+        return "This is already saved. Do not send it again. Say you will ring them, and ask if there is anything else."
+    if amount:
+        pass
+    elif e["offer_price"] and e["price_approved"]:  # The price was settled; only the time is changing.
+        new.update(target=e["offer_price"], price_limit=e["offer_price"])
+    if e["state"] != "calling_vendor":
+        move_errand(con, e, "calling_vendor", who, call_id)
+    set_fields(con, e["id"], tries=0, missed=0, vendor_ok=0, price_approved=0, note=None, offer_price=None, offer_day=None, offer_time=None, **new)
+    return calls.ring_vendor(con, get_errand(con, e["id"]))
+
+
+def vendor_answer(con, who, call_id, errand_id, action, amount, all_included, day, time):
+    """A vendor may only answer about the job we rang about. Nothing here may tell them the family's top price."""
+    job = calls.vendor_errand(con, who["id"])
+    if not job or job["errand_id"] != errand_id:
+        raise RuleError("This vendor can only answer about the job you rang about.")
+    e = get_errand(con, errand_id)
+    bye = "Say this aloud and thank them. Do not end the call in this turn: wait for their reply, then end it."
+    if e["state"] == "booked" and action == "approve":
+        set_fields(con, e["id"], vendor_ok=1, note=None)
+        calls.add_news(con, calls.child_for(con, e), f"Booked, and {who['name']} has confirmed: {e['problem'] or e['type']}, {offer(e)}")
+        say = "It is confirmed. " + bye
+    elif action == "reject" and e["state"] in ("booked", "calling_vendor"):
+        was = e["state"]
+        if was == "booked":
+            move_errand(con, e, "calling_vendor", who, call_id)
+        calls.need_child(con, e, f"{who['name']} cannot come after all, and the parent still expects them" if was == "booked" else f"{who['name']} cannot do this job")
+        say = "Say that is all right. " + bye
+    elif action == "quote" and e["state"] in ("booked", "calling_vendor"):
+        firm = amount and amount == e["last_price"]  # Asked for less and repeated the same price, now or on an earlier call: that is their answer.
+        set_fields(con, e["id"], last_price=amount or e["last_price"])
+        decision = rules.price_decision(amount, all_included, e["target"], e["price_limit"], rules.BARGAIN_TRIES if firm else e["tries"], bool(who["trusted"]))
+        if decision == "ask_total":
+            raise RuleError("Ask for the full price including parts and visit charge.")
+        if decision == "bargain":
+            set_fields(con, e["id"], tries=e["tries"] + 1)
+            if day and time and e["state"] == "calling_vendor":  # Kept in case the call ends before the final answer is sent.
+                set_fields(con, e["id"], offer_price=amount, offer_day=rules.resolve_day(day), offer_time=rules.resolve_time(time))
+            log(con, call_id, who["name"], "quote", f"#{e['id']} {amount} -> bargain")
+            return {"say": f"Ask politely if they can do it for {rupees(e['target'])}. Do not argue or invent other offers. "
+                           "As soon as they answer, call update_errand quote with the price they say, even if it has not changed. "
+                           "Nothing is agreed yet: never say it is final, done or booked, and never say you are checking or confirming."}
+        if not day or not time:
+            raise RuleError("Ask which day and time they can come, then send the quote again.")
+        day, time = rules.resolve_day(day), rules.resolve_time(time)
+        rules.check_not_past(day, time)
+        if e["state"] == "booked":
+            move_errand(con, e, "calling_vendor", who, call_id)
+        set_fields(con, e["id"], offer_price=amount, offer_day=day, offer_time=time, note=None, vendor_ok=0, price_approved=int(decision == "accept"))
+        e = get_errand(con, errand_id)
+        log(con, call_id, who["name"], "quote", f"#{e['id']} {amount} -> {decision}")
+        if decision == "ask_child":
+            move_errand(con, e, "waiting_for_child", who, call_id)
+            calls.need_child(con, e)
+            say = "Nothing is booked yet. Say you will check with the family and ring back in a few minutes. " + bye
+        else:
+            after_price_ok(con, e, who, call_id)
+            say = ("It is booked. Say the day, time and price once. " if e["state"] == "booked" else
+                   "Say the price is fine, and that you will ring back soon to confirm the time. It is not booked yet. ") + bye
+    else:
+        raise RuleError("Use quote for a price and time, approve if they confirm a booked visit, or reject if they cannot do it.")
+    return {"say": say}
 
 
 def finish_reminder(con, e, outcome, who, call_id):
     for step in ("parent_informed", "follow_up_due", "done" if outcome == "done" else "not_done"):
         if step != e["state"]:
             move_errand(con, e, step, who, call_id)
-    # A reminder someone set for themselves is nobody else's news.
-    own = con.execute("SELECT name FROM people WHERE id = ?", (e["asked_by"],)).fetchone()["name"] == e["person"]
-    set_fields(con, e["id"], outcome=outcome, reported=int(own))
+    set_fields(con, e["id"], outcome=outcome)
+    asker = dict(con.execute("SELECT * FROM people WHERE id = ?", (e["asked_by"],)).fetchone())
+    if asker["role"] == "child" and asker["name"] not in (e["person"], who["name"]):  # Their own reminder is no news to them.
+        calls.add_news(con, asker, calls.reminder_result({**e, "outcome": outcome}), now=outcome == "not_reached")
 
 
 # 5. Change an errand
 def update_errand(con, who, call_id, errand_id, action, amount=None, all_included=False, day=None, time=None):
+    if who["role"] == "vendor":
+        return vendor_answer(con, who, call_id, errand_id, action, amount, all_included, day, time)
     e = get_errand(con, errand_id)
     child = who["role"] == "child"
 
@@ -229,8 +372,13 @@ def update_errand(con, who, call_id, errand_id, action, amount=None, all_include
         say = "Thank them warmly. Do not ask again." if action == "done" else "Say that is all right. Do not scold or push."
 
     elif action == "cancel":
+        was = e["state"]
         move_errand(con, e, "cancelled", who, call_id)
         say = "Say it is cancelled."
+        contact = calls.contact_for(con, e)
+        if was in ("waiting_for_child", "waiting_for_parent", "booked", "parent_informed") and e["type"] != "reminder" and contact and not calls.why_not(contact):
+            calls.ring_vendor(con, e, "vendor_cancel")
+            say += f" Say you will let {contact['name']} know."
 
     elif action == "quote":
         if e["state"] != "calling_vendor":
@@ -257,20 +405,35 @@ def update_errand(con, who, call_id, errand_id, action, amount=None, all_include
         return {"decision": decision, "state": e["state"], "offer": offer(e), "say": say}
 
     elif action in ("approve", "reject"):
-        needed = {"waiting_for_child": "child", "waiting_for_parent": "parent"}.get(e["state"])
-        if not needed:
+        for_child = e["state"] == "waiting_for_child" or e["state"] == "waiting_for_parent" and calls.parent_out_of_reach(con, e)
+        for_parent = e["state"] == "waiting_for_parent"
+        stuck = child and bool(e["note"]) and e["state"] in ("calling_vendor", "booked")
+        change = action == "reject" and bool(amount or day or time)
+        if change and e["type"] != "reminder" and e["state"] in ("calling_vendor", "waiting_for_child", "waiting_for_parent", "booked", "parent_informed") \
+                and (child or e["state"] != "waiting_for_child"):
+            say = try_again(con, e, who, call_id, amount, day, time)
+        elif stuck and action == "approve":
+            say = calls.ring_vendor(con, e, "vendor_confirm" if e["state"] == "booked" else "vendor_ask")
+        elif not (for_child or for_parent):
             raise RuleError("Nothing on this errand is waiting for an answer.")
-        if who["role"] != needed:
-            raise RuleError(f"Only the {needed} can answer this.")
-        if action == "reject" or e["missed"] >= 2 and child:
+        elif not (child and for_child or not child and for_parent):
+            raise RuleError(f"Only the {'parent' if for_parent else 'child'} can answer this.")
+        elif action == "approve" and offer_passed(e):
+            raise RuleError("That time has already passed, so it cannot be booked. Ask for a new day and time, then call update_errand reject with them.")
+        elif action == "reject":
             move_errand(con, e, "calling_vendor", who, call_id)
-            set_fields(con, e["id"], tries=0, missed=0, offer_price=None, offer_day=None, offer_time=None)
-            say = "Ask what day or price would suit. The vendor has to be asked again, or the errand can be cancelled."
-        elif child:
-            say = after_price_ok(con, e, who, call_id)
+            set_fields(con, e["id"], tries=0, missed=0, offer_price=None, offer_day=None, offer_time=None, note=None)
+            say = "Ask what day or price would suit, then call update_errand reject with it. Or the errand can be cancelled."
+            if not child:
+                calls.need_child(con, e, f"{who['name']} said the time does not suit")
+        elif e["state"] == "waiting_for_child" and e["missed"] >= 2:
+            say = try_again(con, e, who, call_id, None, None, None)
+        elif e["state"] == "waiting_for_child":
+            set_fields(con, e["id"], price_approved=1, note=None)
+            say = after_price_ok(con, get_errand(con, e["id"]), who, call_id)
         else:
             go_book(con, e, who, call_id)
-            say = "It is booked. Ask which day and time it is, to check they understood. Do not accept only yes."
+            say = "It is booked. " + ("Say the day and time." if child else "Ask which day and time it is, to check they understood. Do not accept only yes.")
 
     elif action == "told_parent":
         if e["state"] != "booked":
@@ -294,7 +457,12 @@ def update_errand(con, who, call_id, errand_id, action, amount=None, all_include
             missed = e["missed"] + (action == "did_not_come")
             set_fields(con, e["id"], missed=missed, tries=0)
             move_errand(con, e, "waiting_for_child" if missed >= 2 else "calling_vendor", who, call_id)
-            say = "They missed twice. The child must decide what to do." if missed >= 2 else "Say the vendor needs to be asked for a new time."
+            set_fields(con, e["id"], vendor_ok=0)
+            if missed >= 2:
+                calls.need_child(con, e)
+                say = "They missed twice. The child must decide what to do."
+            else:
+                say = "Say the vendor needs to be asked for a new time. " + calls.ring_vendor(con, e)
     else:
         raise RuleError("Action must be quote, approve, reject, told_parent, done, not_done, did_not_come or cancel.")
 
@@ -303,24 +471,47 @@ def update_errand(con, who, call_id, errand_id, action, amount=None, all_include
 
 
 # 6. Save something: a contact, or a message for the family
-def save_contact(con, who, call_id, name, trade=None, phone=None):
-    name = rules.clean(name)
-    if not name:
-        raise RuleError("Ask for the name.")
+def save_contact(con, who, call_id, name=None, trade=None, phone=None, caller_words=None):
+    """A phone number is read back digit by digit and saved only after a clear yes."""
+    heard = con.execute("SELECT * FROM unconfirmed WHERE person_id = ?", (who["id"],)).fetchone()
     number = rules.normal_phone(phone) if phone else None
     if phone and not number:
         raise RuleError("That phone number is not 10 digits. Ask for it again, slowly.")
+    name = rules.clean(name) or (heard["name"] if heard else None)
+    if not name:
+        raise RuleError("Ask for the name.")
     child = who["role"] == "child"
     old = con.execute("SELECT * FROM contacts WHERE name = ?", (name,)).fetchone()
     if old and not child:
         raise RuleError("Only the child can change a saved contact. This protects the family from scams.")
+    same = heard and heard["name"].lower() == name.lower() and number in (None, heard["phone"])
+    if same and not caller_words and not number:
+        raise RuleError("That number is not confirmed yet. Read it back and ask if it is right.")
+    if same and caller_words and not rules.is_clear_yes(caller_words):
+        con.execute("DELETE FROM unconfirmed WHERE person_id = ?", (who["id"],))
+        raise RuleError("The number was not confirmed. Ask for the whole number again, slowly.")
+    if number and not (same and caller_words):
+        taken = con.execute("SELECT name FROM people WHERE phone = ? UNION SELECT name FROM contacts WHERE phone = ? AND name != ? COLLATE NOCASE", (number, number, name)).fetchone()
+        if taken:
+            raise RuleError(f"That number is already saved for {taken['name']}. Ask for the number again.")
+        con.execute("INSERT OR REPLACE INTO unconfirmed (person_id, name, trade, phone) VALUES (?,?,?,?)", (who["id"], name, rules.clean(trade), number))
+        digits = " ".join(number[3:8]) + ", " + " ".join(number[8:])
+        return {"digits": digits, "say": f"NOT saved yet. Say {name}'s number back one digit at a time: {digits}. Ask if it is right and wait. "
+                                         "Then call save_info again with the same name and phone, and their exact answer in caller_words."}
+    if same:
+        number, trade = heard["phone"], trade or heard["trade"]
+        con.execute("DELETE FROM unconfirmed WHERE person_id = ?", (who["id"],))
     if old:
         con.execute("UPDATE contacts SET trade = COALESCE(?, trade), phone = COALESCE(?, phone), trusted = 1 WHERE id = ?",
                     (rules.clean(trade), number, old["id"]))
     else:
         con.execute("INSERT INTO contacts (name, trade, phone, trusted) VALUES (?,?,?,?)", (name, rules.clean(trade), number, int(child)))
     log(con, call_id, who["name"], "save_contact", name)
-    return {"say": f"{name} is saved." + ("" if child else " The child will be asked before any booking with them.")}
+    say = f"{name} is saved." + ("" if child else " The child will be asked before any booking with them.")
+    waiting = con.execute("SELECT * FROM errands WHERE contact = ? COLLATE NOCASE AND state = 'calling_vendor'", (name,)).fetchall() if number and child else []
+    for e in waiting:
+        say += f" For the open errand, {e['problem'] or e['type']}: " + calls.ring_vendor(con, dict(e))
+    return {"say": say}
 
 
 def save_message(con, who, call_id, text, caller_words):
@@ -340,6 +531,8 @@ def end_call(con, call_id):
     """A message counts as heard only once the call that read it out has ended."""
     if call_id:
         con.execute("UPDATE messages SET heard = 1 WHERE heard_in = ?", (call_id,))
-        con.execute("UPDATE errands SET reported = 1 WHERE heard_in = ?", (call_id,))
+        con.execute("UPDATE news SET told = 1 WHERE heard_in = ?", (call_id,))
+        con.execute("UPDATE talks SET ended = 1 WHERE call_id = ?", (call_id,))
         log(con, call_id, None, "call_ended")
+        calls.person_hung_up(con, call_id)
     return {"ok": True}

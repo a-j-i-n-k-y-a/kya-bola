@@ -22,7 +22,7 @@ Read before building:
 1. Plain code decides prices, approvals, deadlines and dates. The language model never does.
 2. Nothing happens until the errand is read back and confirmed.
 3. The agent never pays, and never handles card details, PINs, OTPs or ID numbers.
-4. Every call starts by saying it is an AI assistant.
+4. On calls the agent is Swati, speaking on behalf of the family. She need not say she is an AI at the start, but if anyone asks she says so, and she never claims to be a person.
 5. Outside callers get only what the errand needs. Never health history, never that a parent is alone.
 6. No medical advice. Not for emergencies.
 7. `LIVE_CALLS` is false by default, and only `ALLOWED_NUMBERS` may be dialled. Never call a real clinic or business while testing.

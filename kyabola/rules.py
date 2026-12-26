@@ -64,6 +64,26 @@ def missing_fields(errand):
 WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 
 
+MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+
+
+def spoken_date(word, today):
+    """'sunday_27_december' -> that date, the way our own texts write it. None if it has no month name."""
+    parts = re.findall(r"[a-z]+|\d+", word)
+    month = next((MONTHS.index(p[:3]) + 1 for p in parts if p[:3] in MONTHS), None)
+    numbers = [int(p) for p in parts if p.isdigit()]
+    if not month or not numbers:
+        return None
+    year = next((n for n in numbers if n > 31), None)
+    day = date(year or today.year, month, next((n for n in numbers if n <= 31), 0))
+    if not year and day < today - timedelta(days=60):  # Said in December about January.
+        day = day.replace(year=day.year + 1)
+    named = next((p for p in parts if p in WEEKDAYS), None)
+    if named and WEEKDAYS.index(named) != day.weekday():
+        raise ValueError("The weekday and the date do not match")
+    return day
+
+
 def resolve_day(value, today=None):
     """'today', 'tomorrow', 'day_after', a weekday or YYYY-MM-DD -> a date that is not past."""
     today = today or now().date()
@@ -74,7 +94,7 @@ def resolve_day(value, today=None):
     if word in WEEKDAYS:
         return (today + timedelta(days=(WEEKDAYS.index(word) - today.weekday()) % 7)).isoformat()
     try:
-        day = date.fromisoformat(word)
+        day = spoken_date(word, today) or date.fromisoformat(word)
     except ValueError:
         raise RuleError("Day not understood. Ask which day, then send today, tomorrow, day_after, a weekday or YYYY-MM-DD.")
     if day < today:

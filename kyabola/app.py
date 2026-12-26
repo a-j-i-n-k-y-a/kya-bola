@@ -1,4 +1,5 @@
 """The web server Sarvam's agent calls. Every tool needs the TOOLS_SECRET bearer token."""
+import base64
 import hmac
 import json
 import logging
@@ -50,7 +51,7 @@ app = FastAPI(title="Kya Bola?", lifespan=clock, docs_url=None, redoc_url=None, 
 
 def for_agent(answer):
     """Sarvam shows the model only the text its reply template names, so put the whole answer in one field."""
-    saved = "" if answer["ok"] else "NOTHING WAS SAVED. "
+    saved = "" if answer["ok"] and "digits" not in answer else "NOTHING WAS SAVED. "
     return {**answer, "reply": saved + json.dumps(answer, ensure_ascii=False)}
 
 
@@ -136,8 +137,15 @@ def find_caller(con, caller):
     phone = rules.normal_phone(caller)
     if phone:
         row = con.execute("SELECT * FROM people WHERE phone = ?", (phone,)).fetchone()
+        if not row:
+            vendor = con.execute("SELECT * FROM contacts WHERE phone = ? ORDER BY id LIMIT 1", (phone,)).fetchone()
+            return {**dict(vendor), "role": "vendor"} if vendor else None
     elif is_tester(caller) or os.environ.get("PHONE_LIVE", "").lower() != "true":  # The browser tester has no phone number.
-        row = con.execute("SELECT * FROM people WHERE name = ? COLLATE NOCASE", (os.environ.get("TEST_CALLER", ""),)).fetchone()
+        name = os.environ.get("TEST_CALLER", "")
+        row = con.execute("SELECT * FROM people WHERE name = ? COLLATE NOCASE", (name,)).fetchone()
+        if not row:  # Rehearse a vendor call by text.
+            vendor = con.execute("SELECT * FROM contacts WHERE name = ?", (name,)).fetchone()
+            return {**dict(vendor), "role": "vendor"} if vendor else None
     else:  # A hidden number on a real call is a stranger.
         row = None
     return dict(row) if row else None
@@ -149,6 +157,8 @@ def run(tool, body, /, **args):
         who = find_caller(con, body.caller)
         if not who:
             return for_agent({"ok": False, "say": "This number is not in the family. Do nothing and share nothing."})
+        if who["role"] == "vendor" and tool is not service.update_errand:
+            return for_agent({"ok": False, "say": "This is a vendor. Talk only about the job you rang about. Share nothing else about the family."})
         con.execute("SAVEPOINT tool")
         try:
             return for_agent({"ok": True, **tool(con, who, body.call_id, **args)})
@@ -192,7 +202,7 @@ def update_errand(body: Update):
 @app.post("/tools/save_info", dependencies=[tools])
 def save_info(body: Save):
     if body.kind == "contact":
-        return run(service.save_contact, body, name=body.name, trade=body.trade, phone=body.phone)
+        return run(service.save_contact, body, name=body.name, trade=body.trade, phone=body.phone, caller_words=body.caller_words)
     return run(service.save_message, body, text=body.text, caller_words=body.caller_words)
 
 
@@ -215,15 +225,30 @@ def health():
     return {"ok": True}
 
 
-def only_this_mac(request: Request):
-    """The board shows family data, so it must not open through the public tunnel."""
+def board_password_ok(request):
+    """True only if BOARD_PASSWORD is set and was typed correctly. The user name does not matter."""
+    wanted = os.environ.get("BOARD_PASSWORD", "")
+    kind, _, coded = request.headers.get("authorization", "").partition(" ")
+    try:
+        given = base64.b64decode(coded).split(b":", 1)[1]
+    except (ValueError, IndexError):
+        return False
+    return len(wanted) >= 12 and kind.lower() == "basic" and hmac.compare_digest(given, wanted.encode())
+
+
+def may_see_board(request: Request):
+    """The board shows family data. On this computer it is open. From anywhere else it needs BOARD_PASSWORD, and without one it does not exist."""
+    if board_password_ok(request):
+        return
     forwarded = any(h in request.headers for h in ("x-forwarded-for", "forwarded", "cf-connecting-ip", "x-real-ip"))
     host = request.headers.get("host", "").rsplit(":", 1)[0]
     if forwarded or host not in ("localhost", "127.0.0.1") or request.client.host not in ("127.0.0.1", "::1"):
+        if len(os.environ.get("BOARD_PASSWORD", "")) >= 12:
+            raise HTTPException(401, headers={"WWW-Authenticate": 'Basic realm="Kya Bola board"'})
         raise HTTPException(404)
 
 
-@app.get("/board.json", dependencies=[Depends(only_this_mac)])
+@app.get("/board.json", dependencies=[Depends(may_see_board)])
 def board_data():
     with db.connect() as con:
         def rows(sql):
@@ -231,9 +256,12 @@ def board_data():
         errands = rows("SELECT * FROM errands ORDER BY id DESC LIMIT 30")
         return {"errands": [{"id": e["id"], "state": e["state"], "details": service.describe(e), "offer": service.offer(e) if e["offer_day"] else ""} for e in errands],
                 "contacts": rows("SELECT name, trade, trusted, last_price FROM contacts"),
-                "changes": rows("SELECT at, who, action, detail FROM changes ORDER BY id DESC LIMIT 40")}
+                "talks": [{**t, "lines": json.loads(t["lines"] or "[]")} for t in rows("SELECT call_id, started, name, role, kind, errand_id, ended, tries, lines FROM talks ORDER BY started DESC LIMIT 40")],
+                "calls": rows("SELECT c.kind, c.state, c.due, c.tries, c.errand_id, COALESCE(p.name, v.name) AS name FROM calls c LEFT JOIN people p ON p.id = c.person_id "
+                              "LEFT JOIN contacts v ON v.id = c.contact_id WHERE c.state IN ('waiting', 'ringing') ORDER BY c.due LIMIT 20"),
+                "changes": rows("SELECT at, who, action, detail FROM changes ORDER BY id DESC LIMIT 200")}
 
 
-@app.get("/", response_class=HTMLResponse, dependencies=[Depends(only_this_mac)])
+@app.get("/", response_class=HTMLResponse, dependencies=[Depends(may_see_board)])
 def board():
     return (Path(__file__).parent / "board.html").read_text()

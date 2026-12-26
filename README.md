@@ -4,7 +4,7 @@
 
 Built for the Sarvam Year-End Hackathon 2026. Track: Call Family More.
 
-> Status: in development. You can ring one number, in Marathi, Hindi or English, and the agent saves, changes and looks up errands in a database. It rings back for reminders. Calls to vendors, and everything else below that is not listed in [docs/USE_CASES.md](docs/USE_CASES.md), are planned.
+> Status: in development. You can ring one number, in Marathi, Hindi or English, and the agent saves, changes and looks up errands in a database. It rings back for reminders. It rings a vendor, bargains, asks you when the price is too high, and rings the vendor back. This has worked once from start to finish on real phones, with a friend playing the vendor. The daily summary is built but has not been tried on a real phone. Anything below that is not listed in [docs/USE_CASES.md](docs/USE_CASES.md) is planned.
 
 ## Try it
 

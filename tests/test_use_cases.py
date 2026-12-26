@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 os.environ["KYABOLA_DB"] = "/tmp/kyabola-import.db"
-from kyabola import app as web, db, rules  # noqa: E402
+from kyabola import app as web, calls, db, rules  # noqa: E402
 
 ROHAN, BABA, STRANGER = "+919000000001", "+919000000002", "+919000000009"
 
@@ -17,6 +17,13 @@ def call(tmp_path, monkeypatch):
     monkeypatch.setenv("TOOLS_SECRET", "test")
     monkeypatch.setenv("TEST_CALLER", "Rohan")
     monkeypatch.setenv("PHONE_LIVE", "true")
+    monkeypatch.setenv("LIVE_CALLS", "false")  # The real .env is loaded on import. Tests must never use its live settings.
+    monkeypatch.setenv("SARVAM_AGENTS_API_KEY", "")
+    monkeypatch.setenv("ALLOWED_NUMBERS", "")
+    monkeypatch.setenv("BOARD_PASSWORD", "")
+    monkeypatch.setenv("SARVAM_PARENT_VERSION", "")
+    monkeypatch.setattr(calls, "get_talk", lambda call_id: None)
+    monkeypatch.setattr(calls, "CHECK_AFTER", 45)
     db.setup()
     with db.connect() as con:
         con.execute("UPDATE people SET phone = ? WHERE name = 'Rohan'", (ROHAN,))
@@ -152,7 +159,7 @@ def test_message_needs_consent_and_is_delivered_once(call):
 def test_parent_cannot_change_a_saved_contact(call):
     assert call("save_info", caller=BABA, kind="contact", name="ramesh", phone="9000000005")["ok"] is False
     assert call("save_info", kind="contact", name="Ramesh", phone="90000")["ok"] is False
-    assert call("save_info", kind="contact", name="Ramesh", phone="90000 00005")["ok"]
+    assert call("save_info", kind="contact", name="Ramesh", phone="90000 00005")["digits"] == "9 0 0 0 0, 0 0 0 0 5"
 
 
 def test_dates(call):

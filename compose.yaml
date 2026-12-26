@@ -1,0 +1,29 @@
+# Runs on any Linux server with Docker. Nothing here belongs to one cloud.
+# "address" gives the server its permanent public web address through Tailscale Funnel. No ports are opened on the machine.
+services:
+  address:
+    image: tailscale/tailscale:stable
+    hostname: ${TS_NAME:-patil-assistant}
+    environment:
+      TS_AUTHKEY: ${TS_AUTHKEY:-}
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_SERVE_CONFIG: /config/funnel.json
+      TS_USERSPACE: "true"
+    volumes:
+      - address:/var/lib/tailscale
+      - ./deploy:/config:ro
+    restart: unless-stopped
+  app:
+    build: .
+    network_mode: service:address
+    env_file: .env
+    volumes:
+      - data:/app/data
+    depends_on: [address]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
+      interval: 30s
+volumes:
+  address:
+  data:

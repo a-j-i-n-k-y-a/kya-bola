@@ -25,7 +25,7 @@ TOOLS = {
         "amount": "Price in rupees", "all_included": "true only if parts and visit charge are included", "day": DAY, "time": TIME}),
     "save_info": ("run", "Save a contact, or a message for the family.", {
         "kind": "contact or message", "name": "Contact name, in English letters", "trade": "Such as plumber", "phone": "10 digits",
-        "text": "The message", "caller_words": "Their exact answer when asked if you may pass it on"}),
+        "text": "The message", "caller_words": "Their exact answer when asked if the number is right, or if you may pass the message on"}),
     "end_call": ("on_end", "Mark messages as heard.", {}),
 }
 if __name__ == "__main__":

@@ -1,14 +1,20 @@
 <!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Kya Bola? live board</title>
 <style>body{font:16px/1.5 system-ui;margin:0 auto;max-width:1000px;padding:32px 20px;background:#fbf9f1;color:#1f2328}h1{margin:0}
 h2{margin:32px 0 8px}table{width:100%;border-collapse:collapse;background:#fff}td,th{text-align:left;padding:10px;border-bottom:1px solid #e5e1d4;vertical-align:top}
-.s{font-weight:600;white-space:nowrap}.refused{color:#b42318}</style>
-<h1>Kya Bola? live board</h1><p id="status">Loading</p><h2>Errands</h2><table id="errands"></table><h2>Contacts</h2><table id="contacts"></table><h2>What just happened</h2><table id="changes"></table>
+.s{font-weight:600;white-space:nowrap}.refused{color:#b42318}details{background:#fff;border-bottom:1px solid #e5e1d4;padding:10px}summary{cursor:pointer}.talk{margin:10px 0 0;max-width:75ch}.talk p{margin:0 0 8px}.talk b{display:inline-block;min-width:64px}.wide{overflow-x:auto}</style>
+<h1>Kya Bola? live board</h1><p id="status">Loading</p><h2>Errands</h2><table id="errands"></table><h2>Contacts</h2><table id="contacts"></table><h2>Coming calls</h2><table id="calls"></table><h2>Conversations</h2><div id="talks"></div><h2>What just happened</h2><table id="changes"></table>
 <script>
 function fill(id,heads,rows){const t=document.getElementById(id);t.replaceChildren();const add=(tag,cells,cls)=>{const r=t.insertRow();cells.forEach((c,i)=>{const d=document.createElement(tag);d.textContent=c??'';if(cls&&i==1)d.className=cls;r.append(d)})};
 add('th',heads);rows.length?rows.forEach(r=>add('td',r.cells,r.cls)):add('td',['Nothing yet'])}
+let shown='';const nice={vendor_ask:'asked for a price',vendor_confirm:'confirmed the visit',vendor_cancel:'cancelled the visit',decide:'needed a decision',agree:'asked about the time',remind:'reminder',check:'asked if it was done',summary:'daily summary'};
+function talks(list){const now=JSON.stringify(list);if(now===shown)return;shown=now;const box=document.getElementById('talks'),open=new Set([...box.querySelectorAll('details[open]')].map(d=>d.dataset.id));box.replaceChildren();
+if(!list.length)box.textContent='Nothing yet';list.forEach(t=>{const d=document.createElement('details'),h=document.createElement('summary'),w=document.createElement('div');d.dataset.id=t.call_id;d.open=open.has(t.call_id);w.className='talk';
+h.textContent=`${t.started.slice(8,10)}/${t.started.slice(5,7)} ${t.started.slice(11,16)}, ${t.name}: ${nice[t.kind]||t.kind}${t.errand_id?`, errand ${t.errand_id}`:''}${t.lines.length?` (${t.lines.length} lines)`:t.ended?t.tries>7?' (no transcript)':' (fetching transcript)':' (on the call)'}`;
+t.lines.forEach(l=>{const p=document.createElement('p'),b=document.createElement('b');b.textContent=l.who=='agent'?'Swati':t.name;p.append(b,' ',l.text);w.append(p)});d.append(h,w);box.append(d)})}
 async function tick(){try{const d=await(await fetch('/board.json')).json();
 fill('errands',['No.','Stage','Errand','Offer'],d.errands.map(e=>({cells:[e.id,e.state.replaceAll('_',' '),e.details,e.offer],cls:'s'})));
 fill('contacts',['Name','Trade','Trusted','Last price'],d.contacts.map(c=>({cells:[c.name,c.trade,c.trusted?'yes':'no',c.last_price]})));
+fill('calls',['Due','Who','Why','State','Tries'],d.calls.map(c=>({cells:[c.due.slice(8,10)+'/'+c.due.slice(5,7)+' '+c.due.slice(11,16),c.name,nice[c.kind]||c.kind,c.state,c.tries],cls:'s'})));talks(d.talks);
 fill('changes',['Time','Action','Who','Detail'],d.changes.map(c=>({cells:[c.at.slice(11,19),c.action.replaceAll('_',' '),c.who,c.detail],cls:c.action=='refused'?'refused':'s'})));
 status.textContent='Updates every 2 seconds'}catch{status.textContent='Cannot reach the server'}}
 const status=document.getElementById('status');tick();setInterval(tick,2000)</script></html>
