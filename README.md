@@ -4,7 +4,7 @@
 
 Built for the Sarvam Year-End Hackathon 2026. Track: Call Family More.
 
-> Status: in development. Today there is one script that turns a typed errand into clear details and reads it back in Marathi. Phone calls and everything else below are planned.
+> Status: in development. You can ring one number, in Marathi, Hindi or English, and the agent saves, changes and looks up errands in a database. It rings back for reminders. Calls to vendors, and everything else below that is not listed in [docs/USE_CASES.md](docs/USE_CASES.md), are planned.
 
 ## Try it
 
